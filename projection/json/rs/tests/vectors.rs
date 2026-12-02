@@ -10,7 +10,7 @@
 //! (tools/json-projection/README.md). The floors on the case counts below are the committed
 //! files'. (wasmtime passes no environment, so the wasm32 leg replays the committed files.)
 
-use ontos_codec::{decode, encode};
+use ontos_codec::{decode_with_limits, encode, DecodeLimits};
 use ontos_core::Value;
 use ontos_json::{readable, total, Error, Limits, Segment};
 
@@ -389,7 +389,15 @@ fn replay(face: Face, case: &Json, tally: &mut Tally) -> Vec<String> {
     }
 
     let value_hex = value_hex.expect("a case without a refusal has value_hex");
-    let value = decode(&hex(&value_hex)).expect("value_hex decodes");
+    // value_hex may be deeper than the decoder's default depth when the case raises
+    // max_value_depth, so it is decoded without bounds, as the Go, TypeScript and Python
+    // replays do.
+    let unbounded = DecodeLimits {
+        max_depth: usize::MAX,
+        max_atom_bytes: usize::MAX,
+        max_tuple_arity: usize::MAX,
+    };
+    let value = decode_with_limits(&hex(&value_hex), unbounded).expect("value_hex decodes");
 
     if let Some(input) = &input {
         match face.parse(input, &limits) {

@@ -36,11 +36,13 @@ const MAX_SAFE = 9007199254740991n;
 /** The largest bound a case sets: every face's bound type holds it, Go's int on GOARCH=386 too. */
 const MAX_LIMIT = 2 ** 31 - 1;
 /**
- * A case with value_hex keeps its value within depth 1024, the codec decoder's default depth,
- * because the Rust replay decodes value_hex under the decoder's defaults. So no case raises
- * max_value_depth above its default, and no value for the writer is deeper.
+ * The deepest value a case holds, and the largest max_value_depth it sets. It is above both
+ * profiles' default (1024), so a deep value meets the default bound (a refusal) and a raised
+ * one (a write and a read). Every replay decodes value_hex without a depth bound.
  */
-const MAX_VALUE_DEPTH = 1024;
+const MAX_VALUE_DEPTH = 4096;
+/** Both profiles' default max_value_depth. */
+const DEFAULT_VALUE_DEPTH = 1024;
 /** Origins are pinned when their rows hold at most this many path segments in all. */
 const ORIGINS_CAP = 20000;
 /**
@@ -941,11 +943,15 @@ function deep(profile, rng) {
 }
 
 function deepValue(rng) {
-  const n = rng.weighted([[3, () => rng.between(1000, MAX_VALUE_DEPTH - 1)], [5, () => rng.between(1, 80)]])();
+  const n = rng.weighted([
+    [2, () => rng.between(DEFAULT_VALUE_DEPTH - 24, DEFAULT_VALUE_DEPTH + 24)],
+    [2, () => rng.between(DEFAULT_VALUE_DEPTH + 25, MAX_VALUE_DEPTH)],
+    [5, () => rng.between(1, 80)],
+  ])();
   const kinds = ["tuple", "list", "compound", "set", "map"];
   const mix = rng.chance(0.3) ? kinds : [rng.pick(kinds)];
   let v = rng.pick([vNull(), A([]), T([]), vInt(1n), vText("x")]);
-  // A map wraps its child two levels down, so a chain of n wrappers stays within depth 1024.
+  // A map wraps its child two levels down, so a chain of wrappers stays within depth n.
   for (let d = height(v); d < n; ) {
     let k = rng.pick(mix);
     if (k === "map" && d + 2 > n) k = "list";
@@ -1193,6 +1199,13 @@ function makeCase(profile, index, seed, pool) {
       Object.assign(needs, { max_text_bytes: out.length, max_json_depth: jsonDepthOf(out) });
     }
     limits = chooseLimits(profile, rng, needs);
+    // A value past the default depth is written only under a raised max_value_depth, which
+    // chooseLimits rarely sets, so most such cases raise it (the JSON depth bound stays
+    // derived unless chooseLimits set it).
+    if (needs.max_value_depth > DEFAULT_VALUE_DEPTH && rng.chance(0.6)) {
+      const n = needs.max_value_depth;
+      limits = { ...limits, max_value_depth: rng.pick([n, n + 1, MAX_VALUE_DEPTH]) };
+    }
     if (limits) c.limits = limits;
     c.value_hex = bytesToHex(Uint8Array.from(enc(value)));
   }

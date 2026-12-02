@@ -205,8 +205,8 @@ pub fn encode_uvarint(mut value: u64, out: &mut Vec<u8>) {
 }
 
 /// How many open tuples [`pre_order`] keeps in place before it moves to the heap: 24 bytes
-/// each on 64-bit, a `slice::Iter` and a depth, on the native stack for one call. The same bound as
-/// ontos-core's walks.
+/// each on 64-bit, a `slice::Iter` and a depth, on the native stack for one call. The same
+/// bound as ontos-core's walks.
 const INLINE_FRAMES: usize = 4;
 
 /// The tuples a walk has open, innermost last, each as its iterator and the depth of its

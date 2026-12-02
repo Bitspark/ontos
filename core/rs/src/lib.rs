@@ -213,7 +213,7 @@ impl Tuple {
 // `Clone`, `PartialEq` and `Hash` walk a tuple's items with a `slice::Iter` and keep the
 // iterators of the tuples still open in a `Frames`, whose first `INLINE_FRAMES` slots are in
 // place: a value nested up to `INLINE_FRAMES + 1` tuples deep, the common case, needs no heap
-// work stack, and a deeper one allocates one, once (Bitspark/ontos#31, Bitspark/ontos#45). There
+// work stack, and a deeper one allocates one (Bitspark/ontos#31, Bitspark/ontos#45). There
 // is no pre-scan for shallow values, so each trait has one code path and reads each item once.
 // `PartialEq` and `Hash` enter a tuple that is its parent's last item in place of the parent,
 // whose frame has nothing left to give, so they keep a frame only for a tuple with items still

@@ -1,84 +1,29 @@
-//! Shallow values cost no work stack (Bitspark/ontos#31).
+//! Walking a value up to five tuples deep costs no work stack (Bitspark/ontos#31,
+//! Bitspark/ontos#45).
 //!
-//! `Clone`, `PartialEq`, `Hash` and dropping walk a value with an explicit heap stack, so a value of
-//! any depth is safe (ontos-internal#340). An atom, or a tuple whose items are all atoms, needs no
-//! such stack: cloning one allocates exactly the buffers the clone owns, and comparing, hashing or
-//! dropping one allocates nothing. A counting global allocator pins this. Its counters are
-//! per thread, so tests running in parallel do not see each other's allocations.
+//! `Clone`, `PartialEq`, `Hash` and dropping walk a value with an explicit stack, so a value of
+//! any depth is safe (ontos-internal#340). The walks keep their first four open tuples in place
+//! (`INLINE_FRAMES` in `src/lib.rs`), so for a value nested up to five tuples deep, cloning
+//! allocates exactly the buffers the clone owns, comparing (either way round) and hashing
+//! allocate nothing, and dropping allocates nothing and frees exactly the value's own buffers. A
+//! deeper value allocates one work stack, once. The counting allocator is shared with
+//! codec/rs/tests/allocations.rs.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
+
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::hint::black_box;
 
+use counting_alloc::{measure, Counts};
 use ontos_core::Value;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Counts {
-    allocs: usize,
-    alloc_bytes: usize,
-    reallocs: usize,
-    deallocs: usize,
-}
+/// `INLINE_FRAMES` in src/lib.rs: the open tuples a walk keeps in place.
+const INLINE_FRAMES: usize = 4;
 
-thread_local! {
-    static COUNTS: Cell<Counts> = const {
-        Cell::new(Counts { allocs: 0, alloc_bytes: 0, reallocs: 0, deallocs: 0 })
-    };
-}
-
-fn record(change: impl FnOnce(&mut Counts)) {
-    // `try_with`: an allocator must not panic, even while the thread is being torn down.
-    let _ = COUNTS.try_with(|cell| {
-        let mut counts = cell.get();
-        change(&mut counts);
-        cell.set(counts);
-    });
-}
-
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(|c| {
-            c.allocs += 1;
-            c.alloc_bytes += layout.size();
-        });
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(|c| {
-            c.allocs += 1;
-            c.alloc_bytes += layout.size();
-        });
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record(|c| c.reallocs += 1);
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        record(|c| c.deallocs += 1);
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-/// Runs `f` and returns what it allocated on this thread.
-fn measure<R>(f: impl FnOnce() -> R) -> (R, Counts) {
-    COUNTS.with(|cell| cell.set(Counts::default()));
-    let result = f();
-    (result, COUNTS.with(Cell::get))
-}
-
-/// The heap buffers a shallow value owns, as (count, bytes): one per non-empty atom, holding its
-/// bytes, and one per non-empty tuple, holding its items. Empty ones own no buffer.
+/// The heap buffers a value owns, as (count, bytes): one per non-empty atom, holding its bytes,
+/// and one per non-empty tuple, holding its items. Empty ones own no buffer.
 fn owned_buffers(value: &Value) -> (usize, usize) {
     match value {
         Value::Atom(atom) if atom.is_empty() => (0, 0),
@@ -98,6 +43,15 @@ fn owned_buffers(value: &Value) -> (usize, usize) {
     }
 }
 
+/// `depth` one-item tuples around the atom "a".
+fn chain(depth: usize) -> Value {
+    let mut v = Value::atom([0x61]);
+    for _ in 0..depth {
+        v = Value::tuple([v]);
+    }
+    v
+}
+
 fn atoms() -> Vec<Value> {
     vec![
         Value::atom([]),
@@ -107,9 +61,11 @@ fn atoms() -> Vec<Value> {
     ]
 }
 
-/// Atoms, and tuples whose items are all atoms: the empty tuple, a single item, the canonical-key
-/// pair a consumer builds per fact, and a wider tuple that includes the empty atom.
-fn shallow_values() -> Vec<Value> {
+/// Values up to `INLINE_FRAMES + 1` tuples deep: atoms; tuples of atoms (the empty tuple, a
+/// single item, the canonical-key pair a consumer builds per fact, a wider tuple that includes
+/// the empty atom); a tuple of pairs; a key with one composite argument; a tuple with a nested
+/// tuple before an atom; and the deepest chain that stays in place.
+fn values() -> Vec<Value> {
     let mut values = atoms();
     values.push(Value::tuple([]));
     values.push(Value::tuple([Value::atom([0x61])]));
@@ -118,13 +74,29 @@ fn shallow_values() -> Vec<Value> {
         Value::atom([0x76; 16]),
     ]));
     values.push(Value::tuple(atoms().into_iter().chain(atoms())));
+    values.push(Value::tuple([
+        Value::tuple([Value::atom([1; 4]), Value::atom([2; 4])]),
+        Value::tuple([Value::atom([3; 4]), Value::atom([4; 4])]),
+    ]));
+    values.push(Value::tuple([
+        Value::atom([0x6b; 16]),
+        Value::tuple([Value::atom([1; 8]), Value::atom([2; 8])]),
+    ]));
+    values.push(Value::tuple([
+        Value::tuple([
+            Value::atom([1]),
+            Value::tuple([Value::atom([2]), Value::atom([3])]),
+        ]),
+        Value::atom([4]),
+    ]));
+    values.push(chain(INLINE_FRAMES + 1));
     values
 }
 
 /// Also the positive control: these counts are not zero, so the counter is live on this thread.
 #[test]
-fn cloning_a_shallow_value_allocates_only_the_clone() {
-    for value in shallow_values() {
+fn cloning_allocates_only_the_clone() {
+    for value in values() {
         let (clone, counts) = measure(|| black_box(&value).clone());
         let (buffers, bytes) = owned_buffers(&value);
         assert_eq!(
@@ -142,25 +114,33 @@ fn cloning_a_shallow_value_allocates_only_the_clone() {
 }
 
 #[test]
-fn comparing_shallow_values_allocates_nothing() {
-    let values = shallow_values();
+fn comparing_allocates_nothing_either_way_round() {
+    let values = values();
+    // A value far deeper than the in-place frames, on either side: the walk stops at the first
+    // difference, before it could need the heap.
+    let deep = chain(100);
     for a in &values {
         for b in &values {
             let (equal, counts) = measure(|| black_box(a) == black_box(b));
             assert_eq!(counts, Counts::default(), "{a} == {b}");
             assert_eq!(equal, std::ptr::eq(a, b), "{a} == {b}");
         }
-        // A deep value on the other side: a shallow left side settles it without a walk.
-        let deep = Value::tuple([Value::tuple([a.clone()])]);
+        let copy = a.clone();
+        let (equal, counts) = measure(|| black_box(a) == black_box(&copy));
+        assert_eq!(counts, Counts::default(), "{a} == its clone");
+        assert!(equal);
         let (equal, counts) = measure(|| black_box(a) == black_box(&deep));
-        assert_eq!(counts, Counts::default(), "{a} == {deep}");
+        assert_eq!(counts, Counts::default(), "{a} == deep");
+        assert!(!equal);
+        let (equal, counts) = measure(|| black_box(&deep) == black_box(a));
+        assert_eq!(counts, Counts::default(), "deep == {a}");
         assert!(!equal);
     }
 }
 
 #[test]
-fn hashing_a_shallow_value_allocates_nothing() {
-    for value in shallow_values() {
+fn hashing_allocates_nothing() {
+    for value in values() {
         let mut hasher = DefaultHasher::new();
         let ((), counts) = measure(|| black_box(&value).hash(&mut hasher));
         assert_eq!(counts, Counts::default(), "hash of {value}");
@@ -169,8 +149,8 @@ fn hashing_a_shallow_value_allocates_nothing() {
 }
 
 #[test]
-fn dropping_a_shallow_value_only_frees_its_own_buffers() {
-    for value in shallow_values() {
+fn dropping_only_frees_the_value_own_buffers() {
+    for value in values() {
         let (buffers, _) = owned_buffers(&value);
         let shown = value.to_string();
         let ((), counts) = measure(|| drop(black_box(value)));
@@ -183,4 +163,42 @@ fn dropping_a_shallow_value_only_frees_its_own_buffers() {
             "drop of {shown}"
         );
     }
+}
+
+/// One tuple deeper than the in-place frames hold: each walk allocates one work stack (a
+/// `Vec`'s first capacity, four frames), never grows it, and frees it before it returns.
+/// Dropping needs none: it reuses the value's own item vectors.
+#[test]
+fn one_tuple_past_the_in_place_frames_costs_one_work_stack() {
+    let value = chain(INLINE_FRAMES + 2);
+    let (buffers, bytes) = owned_buffers(&value);
+    let (clone, counts) = measure(|| black_box(&value).clone());
+    assert_eq!(
+        (counts.allocs, counts.reallocs, counts.deallocs),
+        (buffers + 1, 0, 1),
+        "{counts:?}"
+    );
+    assert!(counts.alloc_bytes > bytes);
+    let (equal, counts) = measure(|| black_box(&value) == black_box(&clone));
+    assert!(equal);
+    assert_eq!(
+        (counts.allocs, counts.reallocs, counts.deallocs),
+        (1, 0, 1),
+        "{counts:?}"
+    );
+    let mut hasher = DefaultHasher::new();
+    let ((), counts) = measure(|| black_box(&value).hash(&mut hasher));
+    assert_eq!(
+        (counts.allocs, counts.reallocs, counts.deallocs),
+        (1, 0, 1),
+        "{counts:?}"
+    );
+    let ((), counts) = measure(|| drop(black_box(clone)));
+    assert_eq!(
+        counts,
+        Counts {
+            deallocs: buffers,
+            ..Counts::default()
+        }
+    );
 }

@@ -905,6 +905,13 @@ mod tests {
             t.items.push(Value::atom(Vec::<u8>::new()));
         }
         assert!(v != wider, "a difference at the root is still seen");
+        let mut other_leaf = Value::atom(vec![0x62]);
+        for _ in 0..DEEP {
+            other_leaf = Value::tuple([other_leaf]);
+        }
+        assert!(v != other_leaf, "a difference at the bottom is still seen");
+        assert!(other_leaf != v);
+        drop(other_leaf);
         assert_eq!(std_hash(&v), std_hash(&c));
 
         let mut n = Count(0);

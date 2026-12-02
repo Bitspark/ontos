@@ -23,6 +23,8 @@
 //! `docs/spec/ontos-codec.md`; conformance is pinned by `vectors/codec.json`.
 
 use core::fmt;
+use core::mem;
+use core::slice;
 use ontos_core::{Atom, Tuple, Value};
 
 const TAG_ATOM: u8 = 0x00;
@@ -155,8 +157,12 @@ impl DecodeError {
 }
 
 /// Encode a value to its canonical ontos-codec-v1 bytes.
+///
+/// The output is allocated once, at its exact length, which a first walk adds up without
+/// allocating anything for a value nested up to `INLINE_FRAMES + 1` tuples deep
+/// (Bitspark/ontos#45).
 pub fn encode(value: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(encoded_len(value).unwrap_or(0));
     encode_into(value, &mut out);
     out
 }
@@ -198,48 +204,107 @@ pub fn encode_uvarint(mut value: u64, out: &mut Vec<u8>) {
     }
 }
 
-/// Pre-order with an explicit stack (ontos-internal#340), so the depth of a value this writes is never a
-/// property of the native stack. Children are pushed in reverse so they are written in order;
-/// the bytes are exactly the recursive walk's.
-///
-/// An atom, or a tuple whose items are all atoms, is the common case and is written directly in
-/// the same order, without allocating a stack (Bitspark/ontos#31).
-fn encode_into(value: &Value, out: &mut Vec<u8>) {
-    let shallow = match value {
-        Value::Atom(_) => true,
-        Value::Tuple(tuple) => tuple.items().iter().all(Value::is_atom),
-    };
-    if shallow {
-        write_head(value, out);
-        if let Value::Tuple(tuple) = value {
-            for item in tuple.items() {
-                write_head(item, out);
-            }
+/// How many open tuples [`pre_order`] keeps in place before it moves to the heap: 16 bytes
+/// each on 64-bit, one `slice::Iter`, on the native stack for one call. The same bound as
+/// ontos-core's walks.
+const INLINE_FRAMES: usize = 4;
+
+/// The iterators of the tuples a walk has open, innermost last: a LIFO whose first
+/// `INLINE_FRAMES` entries live in place and the rest in a heap vector that is allocated only
+/// when the walk goes that deep (Bitspark/ontos#45). A free slot holds an empty iterator.
+struct Frames<'a> {
+    inline: [slice::Iter<'a, Value>; INLINE_FRAMES],
+    len: usize,
+    spill: Vec<slice::Iter<'a, Value>>,
+}
+
+impl<'a> Frames<'a> {
+    fn new() -> Self {
+        Self {
+            inline: Default::default(),
+            len: 0,
+            spill: Vec::new(),
         }
-        return;
     }
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        write_head(value, out);
-        if let Value::Tuple(tuple) = value {
-            pending.extend(tuple.items().iter().rev());
+
+    fn push(&mut self, frame: slice::Iter<'a, Value>) {
+        match self.inline.get_mut(self.len) {
+            Some(slot) => *slot = frame,
+            None => self.spill.push(frame),
+        }
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<slice::Iter<'a, Value>> {
+        self.len = self.len.checked_sub(1)?;
+        match self.inline.get_mut(self.len) {
+            Some(slot) => Some(mem::take(slot)),
+            None => self.spill.pop(),
         }
     }
 }
 
-/// Writes what a value contributes before its items: all of an atom, or a tuple's tag and arity.
-fn write_head(value: &Value, out: &mut Vec<u8>) {
-    match value {
+/// Calls `visit` on `value` and every value inside it, in pre-order, the order of the
+/// encoding, with each one's depth (the root at 0, as codec §4.1 counts it). The stack holds the
+/// open tuples' iterators, not one native frame per level (ontos-internal#340), so a value of
+/// any depth is walked, and it allocates only past `INLINE_FRAMES` open tuples. `encode`, its
+/// length and `measure` share this walk.
+fn pre_order<'a>(value: &'a Value, mut visit: impl FnMut(&'a Value, usize)) {
+    visit(value, 0);
+    let Value::Tuple(root) = value else {
+        return;
+    };
+    let mut frames = Frames::new();
+    let mut items = root.items().iter();
+    loop {
+        match items.next() {
+            Some(item) => {
+                visit(item, frames.len + 1);
+                if let Value::Tuple(tuple) = item {
+                    frames.push(mem::replace(&mut items, tuple.items().iter()));
+                }
+            }
+            None => match frames.pop() {
+                Some(parent) => items = parent,
+                None => return,
+            },
+        }
+    }
+}
+
+/// The length of `value`'s canonical encoding, or `None` if it does not fit a `usize`, which a
+/// value held in memory cannot reach: each value's head is at most 11 bytes (6 on a 32-bit
+/// target), never more than the memory the value takes in its parent's item vector.
+fn encoded_len(value: &Value) -> Option<usize> {
+    let mut total: Option<usize> = Some(0);
+    pre_order(value, |value, _| {
+        let head = match value {
+            Value::Atom(atom) => head_len(atom.len()).checked_add(atom.len()),
+            Value::Tuple(tuple) => Some(head_len(tuple.len())),
+        };
+        total = total.zip(head).and_then(|(sum, n)| sum.checked_add(n));
+    });
+    total
+}
+
+/// The tag and the uvarint length or arity: what a value writes before its bytes or items.
+fn head_len(n: usize) -> usize {
+    1 + uvarint_len(n as u64) as usize
+}
+
+/// Writes `value`'s canonical bytes in pre-order; the bytes are exactly the recursive walk's.
+fn encode_into(value: &Value, out: &mut Vec<u8>) {
+    pre_order(value, |value, _| match value {
         Value::Atom(atom) => {
             out.push(TAG_ATOM);
-            encode_uvarint(atom.bytes().len() as u64, out);
+            encode_uvarint(atom.len() as u64, out);
             out.extend_from_slice(atom.bytes());
         }
         Value::Tuple(tuple) => {
             out.push(TAG_TUPLE);
             encode_uvarint(tuple.len() as u64, out);
         }
-    }
+    });
 }
 
 struct Reader<'a> {
@@ -491,7 +556,8 @@ impl std::error::Error for MeasureError {}
 ///
 /// A Rust [`Value`] owns its children, so it cannot share a subtree, and its tree is
 /// already expanded in memory: `measure` is a plain walk, with no memo, over every value
-/// once. It keeps an explicit stack, so a value of any height can be measured. Its
+/// once. It keeps an explicit stack, so a value of any height can be measured, and allocates
+/// nothing for a value nested up to five tuples deep unless it is over a bound. Its
 /// arithmetic saturates at each bound, so it never overflows, and it always finishes the
 /// walk, so its outcome is the one the sharing faces (Go, TypeScript, Python) report for
 /// the same tree.
@@ -501,22 +567,18 @@ pub fn measure(value: &Value, bounds: MeasureBounds) -> Result<Measures, Measure
     let mut height = Saturating::new(bounds.max_height);
     // In a tree, the height is the depth of the deepest value, with the root at depth 0
     // (codec §4.1), so a pre-order walk that carries each value's depth finds it.
-    let mut pending: Vec<(&Value, u64)> = vec![(value, 0)];
-    while let Some((value, depth)) = pending.pop() {
+    pre_order(value, |value, depth| {
         occurrences.add(1);
-        height.raise_to(depth);
+        height.raise_to(depth as u64);
         match value {
             Value::Atom(atom) => {
                 let n = atom.len() as u64;
                 bytes.add(1 + uvarint_len(n));
                 bytes.add(n);
             }
-            Value::Tuple(tuple) => {
-                bytes.add(1 + uvarint_len(tuple.len() as u64));
-                pending.extend(tuple.items().iter().map(|child| (child, depth + 1)));
-            }
+            Value::Tuple(tuple) => bytes.add(1 + uvarint_len(tuple.len() as u64)),
         }
-    }
+    });
     let mut exceeded = Vec::new();
     if bytes.over {
         exceeded.push(MeasureKind::EncodedBytes);
@@ -777,6 +839,83 @@ mod tests {
             [MeasureKind::EncodedBytes, MeasureKind::Occurrences]
         );
         assert_eq!(err.to_string(), "over limit: encoded_bytes, occurrences");
+    }
+
+    /// The recursive encoder the walk replaces, as the reference for its bytes.
+    fn encode_recursively(value: &Value, out: &mut Vec<u8>) {
+        match value {
+            Value::Atom(atom) => {
+                out.push(TAG_ATOM);
+                encode_uvarint(atom.len() as u64, out);
+                out.extend_from_slice(atom.bytes());
+            }
+            Value::Tuple(tuple) => {
+                out.push(TAG_TUPLE);
+                encode_uvarint(tuple.len() as u64, out);
+                for item in tuple.items() {
+                    encode_recursively(item, out);
+                }
+            }
+        }
+    }
+
+    /// (occurrences, height), recursively.
+    fn count_recursively(value: &Value) -> (u64, u64) {
+        match value {
+            Value::Atom(_) => (1, 0),
+            Value::Tuple(tuple) => tuple
+                .items()
+                .iter()
+                .map(count_recursively)
+                .fold((1, 0), |(n, h), (child_n, child_h)| {
+                    (n + child_n, h.max(child_h + 1))
+                }),
+        }
+    }
+
+    /// Values nested past the walk's in-place frames, with siblings at every level, so the
+    /// heap spill and the return from it are both covered. A comb of `depth` holds an atom, a
+    /// comb of `depth - 1` and a tuple of two atoms, each level's own; the atoms' lengths cross the one-byte
+    /// uvarint boundary.
+    fn walk_corpus() -> Vec<Value> {
+        let mut out = vec![Value::atom([]), Value::tuple([])];
+        for depth in 0..=INLINE_FRAMES + 3 {
+            let mut v = Value::atom(vec![0x63; 130]);
+            for level in 0..depth {
+                v = Value::tuple([
+                    Value::atom(vec![level as u8; level * 40]),
+                    v,
+                    Value::tuple([Value::atom([level as u8]), Value::atom(vec![2; 127])]),
+                ]);
+            }
+            out.push(Value::tuple([v.clone(), Value::tuple([]), v]));
+        }
+        out
+    }
+
+    #[test]
+    fn the_walks_agree_with_the_recursive_reference() {
+        for value in walk_corpus() {
+            let mut expected = Vec::new();
+            encode_recursively(&value, &mut expected);
+            let bytes = encode(&value);
+            assert_eq!(bytes, expected);
+            assert_eq!(
+                bytes.capacity(),
+                bytes.len(),
+                "encode sizes its output once"
+            );
+            assert_eq!(encoded_len(&value), Some(expected.len()));
+            let (occurrences, height) = count_recursively(&value);
+            assert_eq!(
+                measure(&value, UNBOUNDED).unwrap(),
+                Measures {
+                    encoded_bytes: expected.len() as u64,
+                    occurrences,
+                    height,
+                }
+            );
+        }
     }
 
     #[test]

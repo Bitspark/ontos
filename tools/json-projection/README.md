@@ -115,8 +115,10 @@ every face.
 **Two scope choices.** Origins are pinned unless their rows hold more than 20,000 path
 segments: a deep value's origins would be megabytes, and the Python replay checks the origins
 reader's consistency on every accepted case anyway. And no case carries a value deeper than
-1024, the codec decoder's default depth, because the Rust replay decodes `value_hex` under the
-decoder's defaults. So no case raises `max_value_depth`, and deeper texts are always refused.
+4096 or sets `max_value_depth` above it. A deep value past the default 1024 is refused under
+the default bound and, when the case raises `max_value_depth`, written and read back by the
+laws. A deep *text* is generated only near the defaults, so read past them only as such an
+output. Every replay decodes `value_hex` without a depth bound.
 
 ## Why to trust the expectations
 

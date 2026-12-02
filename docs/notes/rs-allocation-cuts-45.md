@@ -1,6 +1,6 @@
 # Rust allocation cuts on shallow walks (Bitspark/ontos#45)
 
-Status: implemented on branch `rs-alloc-cuts`, not yet released. These figures go into the
+Status: on main since v0.18.0, not yet released. These figures go into the
 next release notes, and logos must be told them before that release, because logos pins exact
 allocation controls (logos#4056 retuned them against v0.17's figures).
 

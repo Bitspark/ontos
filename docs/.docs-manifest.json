@@ -425,6 +425,14 @@
       "how-a-release-is-made",
       "first-publication-of-a-new-npm-name"
     ],
+    "docs/notes/rs-allocation-cuts-45.md": [
+      "rust-allocation-cuts-on-shallow-walks-bitsparkontos45",
+      "what-changed",
+      "figures",
+      "logoss-canonical-key",
+      "per-operation-before--after-calls--bytes-frees-where-they-change",
+      "not-done"
+    ],
     "docs/releases/v0.13.0.md": [
       "ontos-v0130",
       "what-is-published",

@@ -52,6 +52,8 @@
 
 use core::fmt;
 use core::hash::{Hash, Hasher};
+use core::mem;
+use core::slice;
 
 /// A foundational ontos value: either opaque bytes (`Atom`) or a finite ordered
 /// tuple of values (`Tuple`). These are the only two constructors.
@@ -62,11 +64,13 @@ use core::hash::{Hash, Hasher};
 /// `Atom("") != Tuple()`).
 ///
 /// `Clone`, `PartialEq`/`Eq`, `Hash`, `Debug`, `Display` and dropping all walk
-/// with an explicit heap stack, never one native frame per nesting level, so a
+/// with an explicit stack, never one native frame per nesting level, so a
 /// value of any depth can be handled and dropped (ontos-internal#340). Their results are the
-/// ones `#[derive]` would give. An atom, or a tuple whose items are all atoms, needs no
-/// stack: `Clone`, `PartialEq` and `Hash` handle it directly, and dropping one allocates
-/// nothing (Bitspark/ontos#31).
+/// ones `#[derive]` would give. `Clone`, `PartialEq` and `Hash` keep the first few open
+/// tuples of their walk in place and use the heap only for a value nested deeper than that,
+/// so they allocate no work stack for the common shallow value. Dropping a value allocates
+/// nothing unless a tuple in it holds a tuple that holds tuples (Bitspark/ontos#31,
+/// Bitspark/ontos#45).
 pub enum Value {
     Atom(Atom),
     Tuple(Tuple),
@@ -122,15 +126,6 @@ impl Value {
     /// True if this value is a tuple.
     pub fn is_tuple(&self) -> bool {
         matches!(self, Self::Tuple(_))
-    }
-
-    /// An atom, or a tuple whose items are all atoms: a value at most two levels deep, which the
-    /// structural traits below handle without a work stack (Bitspark/ontos#31).
-    fn is_shallow(&self) -> bool {
-        match self {
-            Self::Atom(_) => true,
-            Self::Tuple(tuple) => tuple.items.iter().all(Value::is_atom),
-        }
     }
 }
 
@@ -211,26 +206,80 @@ impl Tuple {
 // native stack frame per nesting level: a derived `Drop`, `Clone`, `PartialEq`, `Hash` or
 // `Debug` overflows the stack, and aborts the process, on a value nested deeper than the thread
 // stack holds. That includes merely letting such a value go out of scope. Each impl below walks
-// with an explicit heap stack instead. Every observable result is the derive's: the same
+// with an explicit stack instead. Every observable result is the derive's: the same
 // equality, the same `Hash` write sequence (so the same hash, not merely one consistent with
 // `Eq`), and the same `Debug` text under every format flag, pretty or not.
 //
-// A shallow value (`Value::is_shallow`: an atom, or a tuple whose items are all atoms) is the
-// common case, and a stack for it cost a heap allocation on every call (Bitspark/ontos#31).
-// `Clone`, `PartialEq` and `Hash` therefore run the derive's own body on
-// one: it recurses once, into atoms, which cannot nest, so the depth stays bounded. `Drop`
-// needs no such path, because it reuses the tuple's own item vector as its stack.
+// `Clone`, `PartialEq` and `Hash` walk a tuple's items with a `slice::Iter` and keep the
+// iterators of the tuples still open in a `Frames`, whose first `INLINE_FRAMES` slots are in
+// place: a value nested up to `INLINE_FRAMES + 1` tuples deep, the common case, needs no heap
+// work stack, and a deeper one allocates one (Bitspark/ontos#31, Bitspark/ontos#45). There
+// is no pre-scan for shallow values, so each trait has one code path and reads each item once.
+// `PartialEq` and `Hash` enter a tuple that is its parent's last item in place of the parent,
+// whose frame has nothing left to give, so they keep a frame only for a tuple with items still
+// to visit: a chain of one-item tuples needs none, however deep, and they never hold more
+// entries than the stack of values still to visit that they replace. `Clone` keeps every
+// open tuple, because it finishes each parent's item vector after its last child.
+// The `Value` impls handle an atom themselves and hand a tuple to the `Tuple` impl, which walks.
+// `Drop` needs no frames, because it reuses the tuple's own item vector as its stack.
 //
 // `Atom` keeps its derives: it holds bytes, not values, so it cannot nest.
 
+/// How many open tuples a walk keeps in place before it moves to the heap. Each is one
+/// `Frames` slot: 16 bytes for `Hash` (one `slice::Iter` on 64-bit), 32 for `PartialEq` and 40
+/// for `Clone`, held on the native stack for the duration of one call.
+const INLINE_FRAMES: usize = 4;
+
+/// The open tuples of a walk, innermost last: a LIFO whose first `INLINE_FRAMES` entries live
+/// in place and the rest in a heap vector that is allocated only when the walk goes that deep.
+/// The in-place slots hold `T::default()` while free, so there is no `unsafe` and no `Option`.
+struct Frames<T> {
+    inline: [T; INLINE_FRAMES],
+    len: usize,
+    spill: Vec<T>,
+}
+
+impl<T: Default> Frames<T> {
+    fn new() -> Self {
+        Self {
+            inline: core::array::from_fn(|_| T::default()),
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, frame: T) {
+        match self.inline.get_mut(self.len) {
+            Some(slot) => *slot = frame,
+            None => self.spill.push(frame),
+        }
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.len = self.len.checked_sub(1)?;
+        match self.inline.get_mut(self.len) {
+            Some(slot) => Some(mem::take(slot)),
+            None => self.spill.pop(),
+        }
+    }
+}
+
 impl Drop for Tuple {
-    /// Moves every descendant onto one heap stack before it is dropped, so each `Tuple`'s own
-    /// drop sees an empty child list and dropping never recurses.
+    /// Takes the tuple's own item vector as the stack of values still to drop. An atom is
+    /// dropped where it is met; a nested tuple's items are moved out (its tuple items onto the
+    /// stack, its atoms dropped) before it is dropped, so each `Tuple`'s own drop sees an empty
+    /// child list and dropping never recurses. The stack can only grow past its first
+    /// capacity, and so allocate, when a tuple holds a tuple that holds tuples.
     fn drop(&mut self) {
-        let mut pending: Vec<Value> = core::mem::take(&mut self.items);
+        let mut pending: Vec<Value> = mem::take(&mut self.items);
         while let Some(value) = pending.pop() {
             if let Value::Tuple(mut tuple) = value {
-                pending.append(&mut tuple.items);
+                for item in tuple.items.drain(..) {
+                    if item.is_tuple() {
+                        pending.push(item);
+                    }
+                }
             }
         }
     }
@@ -238,83 +287,96 @@ impl Drop for Tuple {
 
 impl Clone for Value {
     fn clone(&self) -> Self {
-        if self.is_shallow() {
-            // `Tuple::clone` clones each item, an atom, through this arm.
-            return match self {
-                Value::Atom(atom) => Value::Atom(atom.clone()),
-                Value::Tuple(tuple) => Value::Tuple(tuple.clone()),
-            };
+        match self {
+            Value::Atom(atom) => Value::Atom(atom.clone()),
+            Value::Tuple(tuple) => Value::Tuple(tuple.clone()),
         }
-        enum Step<'a> {
-            Visit(&'a Value),
-            Close(usize),
-        }
-        let mut steps = vec![Step::Visit(self)];
-        let mut built: Vec<Value> = Vec::new();
-        while let Some(step) = steps.pop() {
-            match step {
-                Step::Visit(Value::Atom(atom)) => built.push(Value::Atom(atom.clone())),
-                Step::Visit(Value::Tuple(tuple)) => {
-                    steps.push(Step::Close(tuple.items.len()));
-                    steps.extend(tuple.items.iter().rev().map(Step::Visit));
-                }
-                Step::Close(arity) => {
-                    let items = built.split_off(built.len() - arity);
-                    built.push(Value::Tuple(Tuple { items }));
-                }
-            }
-        }
-        built
-            .pop()
-            .expect("a clone walk ends with exactly the cloned root")
     }
 }
 
 impl Clone for Tuple {
+    /// Each clone's item vector is allocated once, at its exact arity, when its tuple is
+    /// entered, and filled in order; a frame holds a source iterator and its half-built clone.
     fn clone(&self) -> Self {
-        Self {
-            items: self.items.iter().map(Value::clone).collect(),
+        let mut frames: Frames<(slice::Iter<'_, Value>, Vec<Value>)> = Frames::new();
+        let mut source = self.items.iter();
+        let mut built: Vec<Value> = Vec::with_capacity(self.items.len());
+        loop {
+            match source.next() {
+                Some(Value::Atom(atom)) => built.push(Value::Atom(atom.clone())),
+                Some(Value::Tuple(tuple)) => frames.push((
+                    mem::replace(&mut source, tuple.items.iter()),
+                    mem::replace(&mut built, Vec::with_capacity(tuple.items.len())),
+                )),
+                None => {
+                    let done = Tuple { items: built };
+                    let Some((parent_source, mut parent_built)) = frames.pop() else {
+                        return done;
+                    };
+                    parent_built.push(Value::Tuple(done));
+                    source = parent_source;
+                    built = parent_built;
+                }
+            }
         }
     }
 }
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        if self.is_shallow() {
-            // `Tuple::eq` compares each item, an atom, through this arm, whatever `other` holds.
-            return match (self, other) {
-                (Value::Atom(a), Value::Atom(b)) => a == b,
-                (Value::Tuple(a), Value::Tuple(b)) => a == b,
-                _ => false,
-            };
+        match (self, other) {
+            (Value::Atom(a), Value::Atom(b)) => a == b,
+            (Value::Tuple(a), Value::Tuple(b)) => a == b,
+            _ => false,
         }
-        let mut pairs = vec![(self, other)];
-        while let Some(pair) = pairs.pop() {
-            match pair {
-                (Value::Atom(a), Value::Atom(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (Value::Tuple(a), Value::Tuple(b)) => {
-                    if a.items.len() != b.items.len() {
-                        return false;
-                    }
-                    pairs.extend(a.items.iter().zip(&b.items).rev());
-                }
-                _ => return false,
-            }
-        }
-        true
     }
 }
 
 impl Eq for Value {}
 
 impl PartialEq for Tuple {
+    /// Compares in pre-order, each tuple's arity before its items, and stops at the first
+    /// difference. Arities are checked on entry, so a pair of iterators always ends together.
     fn eq(&self, other: &Self) -> bool {
-        self.items.len() == other.items.len()
-            && self.items.iter().zip(&other.items).all(|(a, b)| a == b)
+        if self.items.len() != other.items.len() {
+            return false;
+        }
+        let mut frames: Frames<(slice::Iter<'_, Value>, slice::Iter<'_, Value>)> = Frames::new();
+        let mut left = self.items.iter();
+        let mut right = other.items.iter();
+        loop {
+            match (left.next(), right.next()) {
+                (Some(Value::Atom(a)), Some(Value::Atom(b))) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Some(Value::Tuple(a)), Some(Value::Tuple(b))) => {
+                    if a.items.len() != b.items.len() {
+                        return false;
+                    }
+                    // Arities are equal, so `right` is done exactly when `left` is, and a
+                    // last item is entered in place of its parent.
+                    let inner = (a.items.iter(), b.items.iter());
+                    if left.as_slice().is_empty() {
+                        (left, right) = inner;
+                    } else {
+                        frames.push((
+                            mem::replace(&mut left, inner.0),
+                            mem::replace(&mut right, inner.1),
+                        ));
+                    }
+                }
+                (Some(_), Some(_)) => return false,
+                _ => match frames.pop() {
+                    Some((parent_left, parent_right)) => {
+                        left = parent_left;
+                        right = parent_right;
+                    }
+                    None => return true,
+                },
+            }
+        }
     }
 }
 
@@ -326,35 +388,42 @@ impl Hash for Value {
     /// by its items. A slice hashes its length with `write_length_prefix`, whose stable
     /// behaviour is `write_usize`; that is the call made here.
     fn hash<H: Hasher>(&self, state: &mut H) {
-        if self.is_shallow() {
-            // The same writes as the walk below; `Tuple::hash` hashes each item, an atom,
-            // through this arm.
-            core::mem::discriminant(self).hash(state);
-            match self {
-                Value::Atom(atom) => atom.hash(state),
-                Value::Tuple(tuple) => tuple.hash(state),
-            }
-            return;
-        }
-        let mut pending = vec![self];
-        while let Some(value) = pending.pop() {
-            core::mem::discriminant(value).hash(state);
-            match value {
-                Value::Atom(atom) => atom.hash(state),
-                Value::Tuple(tuple) => {
-                    state.write_usize(tuple.items.len());
-                    pending.extend(tuple.items.iter().rev());
-                }
-            }
+        mem::discriminant(self).hash(state);
+        match self {
+            Value::Atom(atom) => atom.hash(state),
+            Value::Tuple(tuple) => tuple.hash(state),
         }
     }
 }
 
 impl Hash for Tuple {
+    /// The derive's writes for `items: Vec<Value>`: the length, then each item as
+    /// `Value::hash` writes it, a nested tuple's items before its next sibling.
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_usize(self.items.len());
-        for item in &self.items {
-            item.hash(state);
+        let mut frames: Frames<slice::Iter<'_, Value>> = Frames::new();
+        let mut items = self.items.iter();
+        loop {
+            match items.next() {
+                Some(value) => {
+                    mem::discriminant(value).hash(state);
+                    match value {
+                        Value::Atom(atom) => atom.hash(state),
+                        Value::Tuple(tuple) => {
+                            state.write_usize(tuple.items.len());
+                            if items.as_slice().is_empty() {
+                                items = tuple.items.iter();
+                            } else {
+                                frames.push(mem::replace(&mut items, tuple.items.iter()));
+                            }
+                        }
+                    }
+                }
+                None => match frames.pop() {
+                    Some(parent) => items = parent,
+                    None => return,
+                },
+            }
         }
     }
 }
@@ -696,13 +765,40 @@ mod tests {
         }
     }
 
+    /// Random values up to 5 and up to 10 levels deep, and combs: a comb of `depth` holds an
+    /// atom, a comb of `depth - 1` and another atom. The deeper ones nest past the walks'
+    /// in-place frames (`INLINE_FRAMES`), so they cover the heap spill and the return from it to
+    /// the in-place frames with siblings still to visit.
     fn corpus() -> Vec<Value> {
         let mut g = Gen(0x9e37_79b9_7f4a_7c15);
         let mut out: Vec<Value> = (0..300).map(|_| g.value(5)).collect();
+        out.extend((0..60).map(|_| g.value(10)));
+        out.extend((0..=INLINE_FRAMES + 3).map(comb));
         out.push(Value::atom(Vec::<u8>::new()));
         out.push(Value::tuple(Vec::<Value>::new()));
         out.push(Value::tuple(vec![Value::tuple(Vec::<Value>::new())]));
         out
+    }
+
+    fn comb(depth: usize) -> Value {
+        let mut v = Value::atom(vec![0x63]);
+        for level in 0..depth {
+            let byte = level as u8;
+            v = Value::tuple([Value::atom(vec![byte]), v, Value::atom(vec![byte, byte])]);
+        }
+        v
+    }
+
+    #[test]
+    fn the_corpus_nests_past_the_in_place_frames() {
+        fn height(v: &Value) -> usize {
+            match v {
+                Value::Atom(_) => 0,
+                Value::Tuple(t) => 1 + t.items().iter().map(height).max().unwrap_or(0),
+            }
+        }
+        let deepest = corpus().iter().map(height).max().unwrap();
+        assert!(deepest > INLINE_FRAMES + 2, "{deepest}");
     }
 
     /// Records every call a `Hash` impl makes, so two impls can be compared write for write.
@@ -825,6 +921,13 @@ mod tests {
             t.items.push(Value::atom(Vec::<u8>::new()));
         }
         assert!(v != wider, "a difference at the root is still seen");
+        let mut other_leaf = Value::atom(vec![0x62]);
+        for _ in 0..DEEP {
+            other_leaf = Value::tuple([other_leaf]);
+        }
+        assert!(v != other_leaf, "a difference at the bottom is still seen");
+        assert!(other_leaf != v);
+        drop(other_leaf);
         assert_eq!(std_hash(&v), std_hash(&c));
 
         let mut n = Count(0);

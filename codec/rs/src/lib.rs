@@ -204,18 +204,19 @@ pub fn encode_uvarint(mut value: u64, out: &mut Vec<u8>) {
     }
 }
 
-/// How many open tuples [`pre_order`] keeps in place before it moves to the heap: 16 bytes
-/// each on 64-bit, one `slice::Iter`, on the native stack for one call. The same bound as
+/// How many open tuples [`pre_order`] keeps in place before it moves to the heap: 24 bytes
+/// each on 64-bit, a `slice::Iter` and a depth, on the native stack for one call. The same bound as
 /// ontos-core's walks.
 const INLINE_FRAMES: usize = 4;
 
-/// The iterators of the tuples a walk has open, innermost last: a LIFO whose first
-/// `INLINE_FRAMES` entries live in place and the rest in a heap vector that is allocated only
-/// when the walk goes that deep (Bitspark/ontos#45). A free slot holds an empty iterator.
+/// The tuples a walk has open, innermost last, each as its iterator and the depth of its
+/// items: a LIFO whose first `INLINE_FRAMES` entries live in place and the rest in a heap vector
+/// that is allocated only when the walk goes that deep (Bitspark/ontos#45). A free slot holds an
+/// empty iterator.
 struct Frames<'a> {
-    inline: [slice::Iter<'a, Value>; INLINE_FRAMES],
+    inline: [(slice::Iter<'a, Value>, usize); INLINE_FRAMES],
     len: usize,
-    spill: Vec<slice::Iter<'a, Value>>,
+    spill: Vec<(slice::Iter<'a, Value>, usize)>,
 }
 
 impl<'a> Frames<'a> {
@@ -227,7 +228,7 @@ impl<'a> Frames<'a> {
         }
     }
 
-    fn push(&mut self, frame: slice::Iter<'a, Value>) {
+    fn push(&mut self, frame: (slice::Iter<'a, Value>, usize)) {
         match self.inline.get_mut(self.len) {
             Some(slot) => *slot = frame,
             None => self.spill.push(frame),
@@ -235,7 +236,7 @@ impl<'a> Frames<'a> {
         self.len += 1;
     }
 
-    fn pop(&mut self) -> Option<slice::Iter<'a, Value>> {
+    fn pop(&mut self) -> Option<(slice::Iter<'a, Value>, usize)> {
         self.len = self.len.checked_sub(1)?;
         match self.inline.get_mut(self.len) {
             Some(slot) => Some(mem::take(slot)),
@@ -247,8 +248,10 @@ impl<'a> Frames<'a> {
 /// Calls `visit` on `value` and every value inside it, in pre-order, the order of the
 /// encoding, with each one's depth (the root at 0, as codec §4.1 counts it). The stack holds the
 /// open tuples' iterators, not one native frame per level (ontos-internal#340), so a value of
-/// any depth is walked, and it allocates only past `INLINE_FRAMES` open tuples. `encode`, its
-/// length and `measure` share this walk.
+/// any depth is walked. A tuple that is its parent's last item is entered in place of the
+/// parent, so a frame is kept only for a tuple with items still to visit: a chain of one-item
+/// tuples needs none, and the walk allocates only past `INLINE_FRAMES` such tuples. `encode`,
+/// its length and `measure` share this walk.
 fn pre_order<'a>(value: &'a Value, mut visit: impl FnMut(&'a Value, usize)) {
     visit(value, 0);
     let Value::Tuple(root) = value else {
@@ -256,16 +259,27 @@ fn pre_order<'a>(value: &'a Value, mut visit: impl FnMut(&'a Value, usize)) {
     };
     let mut frames = Frames::new();
     let mut items = root.items().iter();
+    // The depth of the values `items` yields.
+    let mut depth = 1;
     loop {
         match items.next() {
             Some(item) => {
-                visit(item, frames.len + 1);
+                visit(item, depth);
                 if let Value::Tuple(tuple) = item {
-                    frames.push(mem::replace(&mut items, tuple.items().iter()));
+                    let inner = tuple.items().iter();
+                    if items.as_slice().is_empty() {
+                        items = inner;
+                    } else {
+                        frames.push((mem::replace(&mut items, inner), depth));
+                    }
+                    depth += 1;
                 }
             }
             None => match frames.pop() {
-                Some(parent) => items = parent,
+                Some((parent, parent_depth)) => {
+                    items = parent;
+                    depth = parent_depth;
+                }
                 None => return,
             },
         }

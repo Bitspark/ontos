@@ -215,6 +215,11 @@ impl Tuple {
 // place: a value nested up to `INLINE_FRAMES + 1` tuples deep, the common case, needs no heap
 // work stack, and a deeper one allocates one, once (Bitspark/ontos#31, Bitspark/ontos#45). There
 // is no pre-scan for shallow values, so each trait has one code path and reads each item once.
+// `PartialEq` and `Hash` enter a tuple that is its parent's last item in place of the parent,
+// whose frame has nothing left to give, so they keep a frame only for a tuple with items still
+// to visit: a chain of one-item tuples needs none, however deep, and they never hold more
+// entries than the stack of values still to visit that they replace. `Clone` keeps every
+// open tuple, because it finishes each parent's item vector after its last child.
 // The `Value` impls handle an atom themselves and hand a tuple to the `Tuple` impl, which walks.
 // `Drop` needs no frames, because it reuses the tuple's own item vector as its stack.
 //
@@ -350,10 +355,17 @@ impl PartialEq for Tuple {
                     if a.items.len() != b.items.len() {
                         return false;
                     }
-                    frames.push((
-                        mem::replace(&mut left, a.items.iter()),
-                        mem::replace(&mut right, b.items.iter()),
-                    ));
+                    // Arities are equal, so `right` is done exactly when `left` is, and a
+                    // last item is entered in place of its parent.
+                    let inner = (a.items.iter(), b.items.iter());
+                    if left.as_slice().is_empty() {
+                        (left, right) = inner;
+                    } else {
+                        frames.push((
+                            mem::replace(&mut left, inner.0),
+                            mem::replace(&mut right, inner.1),
+                        ));
+                    }
                 }
                 (Some(_), Some(_)) => return false,
                 _ => match frames.pop() {
@@ -399,7 +411,11 @@ impl Hash for Tuple {
                         Value::Atom(atom) => atom.hash(state),
                         Value::Tuple(tuple) => {
                             state.write_usize(tuple.items.len());
-                            frames.push(mem::replace(&mut items, tuple.items.iter()));
+                            if items.as_slice().is_empty() {
+                                items = tuple.items.iter();
+                            } else {
+                                frames.push(mem::replace(&mut items, tuple.items.iter()));
+                            }
                         }
                     }
                 }

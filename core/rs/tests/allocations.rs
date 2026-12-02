@@ -6,7 +6,8 @@
 //! (`INLINE_FRAMES` in `src/lib.rs`), so for a value nested up to five tuples deep, cloning
 //! allocates exactly the buffers the clone owns, comparing (either way round) and hashing
 //! allocate nothing, and dropping allocates nothing and frees exactly the value's own buffers. A
-//! deeper value allocates one work stack, once. The counting allocator is shared with
+//! deeper value allocates one work stack, once; comparing and hashing keep a frame only for a
+//! tuple with items still to visit, so a chain of one-item tuples needs none. The counting allocator is shared with
 //! codec/rs/tests/allocations.rs.
 
 #[path = "support/counting_alloc.rs"]
@@ -52,6 +53,16 @@ fn chain(depth: usize) -> Value {
     v
 }
 
+/// `depth` tuples, each holding the next and then an atom, around the atom "a": every tuple has
+/// an item still to visit after the nested one, so a walk keeps a frame for each.
+fn comb(depth: usize) -> Value {
+    let mut v = Value::atom([0x61]);
+    for _ in 0..depth {
+        v = Value::tuple([v, Value::atom([0x62])]);
+    }
+    v
+}
+
 fn atoms() -> Vec<Value> {
     vec![
         Value::atom([]),
@@ -64,7 +75,7 @@ fn atoms() -> Vec<Value> {
 /// Values up to `INLINE_FRAMES + 1` tuples deep: atoms; tuples of atoms (the empty tuple, a
 /// single item, the canonical-key pair a consumer builds per fact, a wider tuple that includes
 /// the empty atom); a tuple of pairs; a key with one composite argument; a tuple with a nested
-/// tuple before an atom; and the deepest chain that stays in place.
+/// tuple before an atom; and the deepest comb that stays in place.
 fn values() -> Vec<Value> {
     let mut values = atoms();
     values.push(Value::tuple([]));
@@ -89,7 +100,7 @@ fn values() -> Vec<Value> {
         ]),
         Value::atom([4]),
     ]));
-    values.push(chain(INLINE_FRAMES + 1));
+    values.push(comb(INLINE_FRAMES + 1));
     values
 }
 
@@ -170,7 +181,7 @@ fn dropping_only_frees_the_value_own_buffers() {
 /// Dropping needs none: it reuses the value's own item vectors.
 #[test]
 fn one_tuple_past_the_in_place_frames_costs_one_work_stack() {
-    let value = chain(INLINE_FRAMES + 2);
+    let value = comb(INLINE_FRAMES + 2);
     let (buffers, bytes) = owned_buffers(&value);
     let (clone, counts) = measure(|| black_box(&value).clone());
     assert_eq!(
@@ -201,4 +212,19 @@ fn one_tuple_past_the_in_place_frames_costs_one_work_stack() {
             ..Counts::default()
         }
     );
+}
+
+/// A tuple that is its parent's last item is entered in place of the parent, so a chain of
+/// one-item tuples needs no frame at all: comparing and hashing one allocate nothing however
+/// deep it is. Cloning keeps every open tuple, so it is not covered here.
+#[test]
+fn a_chain_needs_no_work_stack_to_compare_or_hash() {
+    let value = chain(10_000);
+    let clone = value.clone();
+    let (equal, counts) = measure(|| black_box(&value) == black_box(&clone));
+    assert_eq!(counts, Counts::default());
+    assert!(equal);
+    let mut hasher = DefaultHasher::new();
+    let ((), counts) = measure(|| black_box(&value).hash(&mut hasher));
+    assert_eq!(counts, Counts::default());
 }

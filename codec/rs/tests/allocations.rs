@@ -35,6 +35,16 @@ fn chain(depth: usize) -> Value {
     v
 }
 
+/// `depth` tuples, each holding the next and then an atom, around the atom "a": every tuple has
+/// an item still to visit after the nested one, so a walk keeps a frame for each.
+fn comb(depth: usize) -> Value {
+    let mut v = Value::atom([0x61]);
+    for _ in 0..depth {
+        v = Value::tuple([v, Value::atom([0x62])]);
+    }
+    v
+}
+
 fn atoms() -> Vec<Value> {
     vec![
         Value::atom([]),
@@ -46,7 +56,7 @@ fn atoms() -> Vec<Value> {
 
 /// Values up to `INLINE_FRAMES + 1` tuples deep: atoms; tuples of atoms (the empty tuple, a
 /// single item, the canonical-key pair a consumer builds per fact, a wider tuple that includes
-/// the empty atom); a tuple of pairs; a key with one composite argument; and the deepest chain
+/// the empty atom); a tuple of pairs; a key with one composite argument; and the deepest comb
 /// that stays in place.
 fn values() -> Vec<Value> {
     let mut values = atoms();
@@ -65,7 +75,7 @@ fn values() -> Vec<Value> {
         Value::atom([0x6b; 16]),
         Value::tuple([Value::atom([1; 8]), Value::atom([2; 8])]),
     ]));
-    values.push(chain(INLINE_FRAMES + 1));
+    values.push(comb(INLINE_FRAMES + 1));
     values
 }
 
@@ -105,7 +115,7 @@ fn measuring_allocates_nothing() {
 /// allocates one work stack.
 #[test]
 fn one_tuple_past_the_in_place_frames_costs_one_work_stack_per_walk() {
-    let value = chain(INLINE_FRAMES + 2);
+    let value = comb(INLINE_FRAMES + 2);
     let (bytes, counts) = count(|| encode(black_box(&value)));
     assert_eq!(
         (counts.allocs, counts.reallocs, counts.deallocs),
@@ -145,4 +155,26 @@ fn a_canonical_key_allocates_only_what_it_keeps() {
         }
     );
     assert!(decode(&bytes).unwrap() == key);
+}
+
+/// A tuple that is its parent's last item is entered in place of the parent, so a chain of
+/// one-item tuples needs no frame at all: encoding one allocates only its output, and measuring
+/// one nothing, however deep it is.
+#[test]
+fn a_chain_needs_no_work_stack() {
+    let value = chain(10_000);
+    let (bytes, counts) = count(|| encode(black_box(&value)));
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 1,
+            alloc_bytes: 2 * 10_000 + 3,
+            reallocs: 0,
+            deallocs: 0,
+        }
+    );
+    assert_eq!(bytes.len(), 2 * 10_000 + 3);
+    let (measures, counts) = count(|| measure(black_box(&value), UNBOUNDED));
+    assert_eq!(counts, Counts::default());
+    assert_eq!(measures.unwrap().height, 10_000);
 }

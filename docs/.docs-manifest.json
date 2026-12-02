@@ -431,6 +431,7 @@
       "figures",
       "logoss-canonical-key",
       "per-operation-before--after-calls--bytes-frees-where-they-change",
+      "decoding",
       "not-done"
     ],
     "docs/releases/v0.13.0.md": [

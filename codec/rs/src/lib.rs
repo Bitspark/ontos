@@ -472,11 +472,12 @@ impl Reader<'_> {
             shift += 7;
         }
 
-        // Canonicality: the bytes just read must equal the shortest-form encoding
-        // of the 64-bit value.
-        let mut canonical = Vec::new();
-        encode_uvarint(result, &mut canonical);
-        if canonical.as_slice() != &self.input[start..self.pos] {
+        // Canonicality: the bytes just read must equal the shortest-form encoding of the
+        // 64-bit value. A uvarint's bytes are its value's base-128 digits, low first, each
+        // with the continuation bit except the last, so the value and the length together
+        // fix them: the read is the shortest form exactly when its length is
+        // `uvarint_len(result)`. Comparing lengths needs no buffer (Bitspark/ontos#45).
+        if (self.pos - start) as u64 != uvarint_len(result) {
             return Err(DecodeError::NonCanonicalUvarint { offset: start });
         }
         Ok(result)
@@ -828,6 +829,96 @@ mod tests {
         assert_eq!((height.value, height.over), (3, false));
         height.raise_to(4);
         assert_eq!((height.value, height.over), (3, true));
+    }
+
+    /// `read_uvarint` checks canonicality by length (Bitspark/ontos#45). This compares it with
+    /// the byte comparison it replaced, re-encoding the value and comparing the bytes read, on
+    /// every input of up to two bytes, on every one- to eleven-byte input whose bytes are
+    /// drawn from the values that matter (0x00, 0x01, 0x7f, 0x80, 0x81, 0xff), and on the
+    /// boundaries of every byte length.
+    #[test]
+    fn the_length_check_is_the_byte_check() {
+        fn by_length(input: &[u8]) -> Result<(u64, usize), DecodeError> {
+            let mut reader = Reader {
+                input,
+                pos: 0,
+                limits: DecodeLimits::default(),
+            };
+            let value = reader.read_uvarint()?;
+            Ok((value, reader.pos))
+        }
+        fn by_bytes(input: &[u8]) -> Result<(u64, usize), DecodeError> {
+            let mut reader = Reader {
+                input,
+                pos: 0,
+                limits: DecodeLimits::default(),
+            };
+            // The value as `read_uvarint` reads it, ignoring its own canonicality verdict.
+            let value = match reader.read_uvarint() {
+                Err(DecodeError::NonCanonicalUvarint { .. }) => {
+                    let mut value = 0u64;
+                    for (i, byte) in input[..reader.pos].iter().enumerate() {
+                        value |= u64::from(byte & 0x7f) << (7 * i);
+                    }
+                    value
+                }
+                other => other?,
+            };
+            let mut canonical = Vec::new();
+            encode_uvarint(value, &mut canonical);
+            if canonical.as_slice() != &input[..reader.pos] {
+                return Err(DecodeError::NonCanonicalUvarint { offset: 0 });
+            }
+            Ok((value, reader.pos))
+        }
+        let mut inputs: Vec<Vec<u8>> = (0..=0xffu8).map(|b| vec![b]).collect();
+        for a in 0..=0xffu8 {
+            for b in 0..=0xffu8 {
+                inputs.push(vec![a, b]);
+            }
+        }
+        let interesting = [0x00u8, 0x01, 0x7f, 0x80, 0x81, 0xff];
+        let mut layer: Vec<Vec<u8>> = vec![Vec::new()];
+        for _ in 0..6 {
+            layer = layer
+                .iter()
+                .flat_map(|prefix| {
+                    interesting.iter().map(move |&b| {
+                        let mut next = prefix.clone();
+                        next.push(b);
+                        next
+                    })
+                })
+                .collect();
+            inputs.extend(layer.iter().cloned());
+        }
+        for len in 1..=11usize {
+            for last in interesting {
+                for fill in [0x80u8, 0x81, 0xff] {
+                    let mut input = vec![fill; len - 1];
+                    input.push(last);
+                    inputs.push(input);
+                }
+            }
+        }
+        for n in [
+            0u64,
+            1,
+            0x7f,
+            0x80,
+            0x3fff,
+            0x4000,
+            1 << 62,
+            u64::MAX >> 1,
+            u64::MAX,
+        ] {
+            let mut input = Vec::new();
+            encode_uvarint(n, &mut input);
+            inputs.push(input);
+        }
+        for input in &inputs {
+            assert_eq!(by_length(input), by_bytes(input), "{input:02x?}");
+        }
     }
 
     #[test]

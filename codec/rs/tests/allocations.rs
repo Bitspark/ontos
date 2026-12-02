@@ -131,6 +131,66 @@ fn one_tuple_past_the_in_place_frames_costs_one_work_stack_per_walk() {
     );
 }
 
+/// The heap buffers a value owns, as (count, bytes): one per non-empty atom, holding its bytes,
+/// and one per non-empty tuple, holding its items.
+fn owned_buffers(value: &Value) -> (usize, usize) {
+    match value {
+        Value::Atom(atom) if atom.is_empty() => (0, 0),
+        Value::Atom(atom) => (1, atom.len()),
+        Value::Tuple(tuple) => {
+            let own = if tuple.is_empty() {
+                (0, 0)
+            } else {
+                (1, tuple.len() * size_of::<Value>())
+            };
+            tuple
+                .items()
+                .iter()
+                .map(owned_buffers)
+                .fold(own, |a, b| (a.0 + b.0, a.1 + b.1))
+        }
+    }
+}
+
+/// The most tuples the decoder has open at once: the non-empty tuples on the deepest path,
+/// because a tuple stays open until its last item is read.
+fn open_tuples(value: &Value) -> usize {
+    match value {
+        Value::Tuple(tuple) if !tuple.is_empty() => {
+            1 + tuple.items().iter().map(open_tuples).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Decoding allocates the buffers the value keeps and, for a non-empty tuple, one stack of the
+/// tuples still being filled, freed before it returns; the stack's first push reserves four
+/// (Vec<Value>, usize) slots, and a fifth open tuple grows it once. Reading a length or an
+/// arity allocates nothing: its canonicality check compares lengths, not bytes
+/// (Bitspark/ontos#45).
+#[test]
+fn decoding_allocates_only_what_it_keeps_and_its_stack() {
+    let slot = size_of::<(Vec<Value>, usize)>();
+    for value in values() {
+        let bytes = encode(&value);
+        let (decoded, counts) = count(|| decode(black_box(&bytes)).unwrap());
+        assert!(decoded == value);
+        let (buffers, kept) = owned_buffers(&value);
+        let open = open_tuples(&value);
+        let stack = usize::from(open > 0);
+        assert_eq!(
+            counts,
+            Counts {
+                allocs: buffers + stack,
+                alloc_bytes: kept + stack * 4 * slot,
+                reallocs: usize::from(open > 4),
+                deallocs: stack,
+            },
+            "decoding {value}"
+        );
+    }
+}
+
 /// The per-fact path a consumer reported (Bitspark/ontos#31): clone two atom arguments, put them
 /// in a tuple and encode it. What survives is exactly the two atoms' buffers, the tuple's item
 /// buffer and the output; nothing is created and freed, or grown, along the way.

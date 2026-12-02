@@ -97,9 +97,28 @@ worst, and stack safety is unchanged: 10^6-deep values still go through `Clone`,
 and differing only at the bottom), `Hash`, `Drop`, `Display`, `Debug`, `encode` and `measure`
 on the default test-thread stack.
 
+### Decoding
+
+`decode` used to allocate, and free, a small buffer for every length and arity it read: its
+canonicality check re-encoded the value and compared the bytes. It now compares lengths. A
+uvarint's bytes are its value's base-128 digits with fixed continuation bits, so the value and
+the length together determine them, and the read is the shortest form exactly when its length
+is `uvarint_len` of its value. A unit test checks that the two checks agree on every input of up
+to two bytes and on about 47,000 longer ones. Decoding now allocates exactly the buffers the
+value keeps, plus, for a non-empty tuple, one stack of the tuples still open, which it frees
+before it returns. Before → after (calls / bytes, frees):
+
+| value                     | decode                    |
+|---------------------------|---------------------------|
+| atom (16 B)               | 2/24, 1 free → 1/16, 0    |
+| tuple of 2 atoms (16, 16) | 7/248, 4 → 4/224, 1       |
+| logos's key (16, 24)      | 7/256, 4 → 4/232, 1       |
+| tuple of 8 atoms (8 B)    | 19/520, 10 → 10/448, 1    |
+| key (atom, (atom, atom))  | 11/328, 6 → 6/288, 1      |
+
 ## Not done
 
 - `Debug` and `Display` still allocate their work stacks. They are diagnostic, not on a hot
   path, and #45 doesn't list them.
-- The codec decoder (`read_value`, and `read_uvarint`'s canonicality check, which allocates a
-  small `Vec` per uvarint) is unchanged: #45 is about the walks over an existing value.
+- The decoder's stack of open tuples is still a heap `Vec`, allocated once per non-empty tuple
+  decoded. Keeping it in place as the walks do would save one more allocation per decode.
